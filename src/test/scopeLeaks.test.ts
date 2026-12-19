@@ -746,3 +746,38 @@ suite('findScopeLeaks - reads that the caller\'s own assignment comes before', (
 		assert.strictEqual(countLiveness(`private _count = 0;\n${call}\nif (a) then { call TAG_fnc_show; };`, '_count = 5;', show), true);
 	});
 });
+
+suite('findScopeLeaks - overwritten values that are run afterwards', () => {
+	/** Whether the leak of `_code` into the caller is live, and whether it is run afterwards. */
+	function codeLeak(caller: string, callee = '_code = compile _this;'): { live: boolean; executed: boolean } {
+		const files = workspace({ '/m/caller.sqf': caller, '/m/fn_callee.sqf': callee });
+		const result = findScopeLeaks(files, [fn('TAG_fnc_callee', 'fn_callee.sqf')]);
+		const [affected] = [...result.writes.get('file:///m/fn_callee.sqf')!.values()][0];
+		return { live: affected.live, executed: affected.executed === true };
+	}
+
+	test('when the caller spawns, calls or execVMs it after the call', () => {
+		for (const run of ['[_obj] spawn _code;', 'call _code;', '[] execVM _code;']) {
+			assert.deepStrictEqual(codeLeak(`private _code = {};\n"" call TAG_fnc_callee;\n${run}`), { live: true, executed: true }, run);
+		}
+	});
+
+	test('not when it is only read, or assigned again before it is run', () => {
+		assert.deepStrictEqual(codeLeak('private _code = {};\n"" call TAG_fnc_callee;\nhint str _code;'), { live: true, executed: false });
+		assert.deepStrictEqual(
+			codeLeak('private _code = "";\n_code = [_code] call TAG_fnc_callee;\n[_obj] spawn _code;', '_code = compile (_this select 0); _code'),
+			{ live: false, executed: false }
+		);
+	});
+
+	test('when a function in between runs it after the call returns to it', () => {
+		const files = workspace({
+			'/m/caller.sqf': 'private _code = {};\ncall TAG_fnc_middle;\nhint str _code;',
+			'/m/fn_middle.sqf': 'call TAG_fnc_callee;\nspawn _code;',
+			'/m/fn_callee.sqf': '_code = {};'
+		});
+		const result = findScopeLeaks(files, [fn('TAG_fnc_middle', 'fn_middle.sqf'), fn('TAG_fnc_callee', 'fn_callee.sqf')]);
+		const [origin] = result.calls.get('file:///m/caller.sqf')![0].names.get('_code')!;
+		assert.strictEqual(origin.executed, true);
+	});
+});

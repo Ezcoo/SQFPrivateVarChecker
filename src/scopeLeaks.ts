@@ -64,6 +64,8 @@ export interface LeakOrigin {
 	 * leaks from. Never `open` in a `LeakingCall`.
 	 */
 	state: OriginState;
+	/** Set when it is `live` because the value it assigns is run: `spawn _code`, `call _code`, ... */
+	executed?: true;
 	/** Copied from `LocalWrite.argument`. */
 	argument?: number;
 	/** Copied from `LocalWrite.cases`; only set while `chain` is empty. */
@@ -95,6 +97,8 @@ export interface AffectedCaller {
 	chain: string[];
 	/** Whether the overwritten variable may be read after the call (see `LeakOrigin.state`). */
 	live: boolean;
+	/** Whether the overwritten variable is run after the call (see `LeakOrigin.executed`). */
+	executed?: true;
 	kind?: LeakKind;
 }
 
@@ -204,6 +208,8 @@ export function findScopeLeaks(
 	// Whether the value that `callSite` (made in file `key`) leaves in `name` may be
 	// read in that frame, or is still there when the frame returns (`open`).
 	const stateCache = new Map<string, OriginState>();
+	// The keys of `stateCache` whose value is run in that frame after the call.
+	const executedAfter = new Set<string>();
 	const stateAfter = (key: string, siteIndex: number, name: string): OriginState => {
 		const cacheKey = `${key}\0${siteIndex}\0${name}`;
 		let state = stateCache.get(cacheKey);
@@ -220,8 +226,20 @@ export function findScopeLeaks(
 				);
 			state = readLater ? 'live' : value.end === 'escapes' ? 'open' : 'dead';
 			stateCache.set(cacheKey, state);
+			if (value.read && value.executed) {
+				executedAfter.add(cacheKey);
+			}
 		}
 		return state;
+	};
+	// `origin` as it is after the call `callSites[siteIndex]` of file `key`, once its `state` is settled there.
+	const settle = (origin: LeakOrigin, key: string, siteIndex: number, name: string): LeakOrigin => {
+		if (origin.state !== 'open') {
+			return origin;
+		}
+		const state = stateAfter(key, siteIndex, name);
+		const executed = executedAfter.has(`${key}\0${siteIndex}\0${name}`);
+		return { ...origin, state, ...(executed ? { executed } : {}) };
 	};
 
 	// Every `call` that runs each frame, as [caller file key, index into its callSites].
@@ -312,8 +330,7 @@ export function findScopeLeaks(
 						if (!mayRun(cases, callSite)) {
 							continue;
 						}
-						const state = origin.state === 'open' ? stateAfter(key, siteIndex, name) : origin.state;
-						addOrigin(result, name, { ...origin, chain: [callSite.label, ...origin.chain], state });
+						addOrigin(result, name, { ...settle(origin, key, siteIndex, name), chain: [callSite.label, ...origin.chain] });
 					}
 				}
 			}
@@ -365,12 +382,12 @@ export function findScopeLeaks(
 						}
 						// The variable is this frame's, but when it is not declared private it
 						// may be its caller's too, and the value lives on there.
-						let state = found.state === 'open' ? stateAfter(callerKey, siteIndex, name) : found.state;
-						if (state === 'open') {
-							state = isLiveOnReturn(frameOfCall(callerKey, siteIndex), name) ? 'live' : 'dead';
+						const settled = settle(found, callerKey, siteIndex, name);
+						if (settled.state === 'open') {
+							settled.state = isLiveOnReturn(frameOfCall(callerKey, siteIndex), name) ? 'live' : 'dead';
 						}
 						const kind = found.chain.length === 0 ? classify(callerKey, siteIndex, target, name, found) : undefined;
-						const origin: LeakOrigin = { ...found, state, ...(kind ? { kind } : {}) };
+						const origin: LeakOrigin = { ...settled, ...(kind ? { kind } : {}) };
 						addOrigin(names, name, origin);
 
 						let byStart = writes.get(origin.fileKey);
@@ -385,6 +402,7 @@ export function findScopeLeaks(
 							callSite,
 							chain: [callSite.label, ...origin.chain],
 							live: origin.state === 'live',
+							...(origin.executed ? { executed: true as const } : {}),
 							...(kind ? { kind } : {})
 						});
 						byStart.set(origin.start, affected);
@@ -460,6 +478,9 @@ function addOrigin(map: Map<string, LeakOrigin[]>, name: string, origin: LeakOri
 		const shorter = origin.chain.length < existing.chain.length ? origin : existing;
 		const state = STATE_RANK[origin.state] > STATE_RANK[existing.state] ? origin.state : existing.state;
 		const merged: LeakOrigin = { ...shorter, state };
+		if (origin.executed || existing.executed) {
+			merged.executed = true;
+		}
 		// Only as harmless or deliberate as it looks along every chain.
 		if (origin.kind !== existing.kind) {
 			delete merged.kind;

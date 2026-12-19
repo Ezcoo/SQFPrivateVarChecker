@@ -608,12 +608,17 @@ function mostSevere<T extends { treatment: LeakTreatment }>(items: T[]): T {
 	});
 }
 
+/** `items` with those whose variable is run afterwards first, so that `mostSevere` describes one of them among equals. */
+function executedFirst<T extends { executed?: true }>(items: T[]): T[] {
+	return [...items].sort((a, b) => Number(b.executed === true) - Number(a.executed === true));
+}
+
 /**
  * Ends the related information for a single caller's or assignment's leak: why it is
- * less serious, and whether the overwritten variable is read afterwards.
+ * less serious, and whether the overwritten variable is read, or even run, afterwards.
  */
-function relatedNote(live: boolean, kind: LeakKind | undefined): string {
-	const read = live ? ' and the variable is read afterwards!' : '';
+function relatedNote(live: boolean, kind: LeakKind | undefined, executed: boolean | undefined): string {
+	const read = !live ? '' : executed ? ' and the variable is run afterwards!' : ' and the variable is read afterwards!';
 	if (kind === 'intentional') {
 		return `; looks intentional${read}`;
 	}
@@ -634,12 +639,16 @@ function scopeLeakDiagnostic(
 	const callerPath = vscode.workspace.asRelativePath(vscode.Uri.parse(first.callerKey));
 	const others = new Set(affected.map(a => `${a.callerKey}@${a.callSite.start}`)).size - 1;
 	const extra = others > 0 ? ` (and ${others} other call${others === 1 ? '' : 's'})` : '';
-	const worst = mostSevere(affected.map(a => ({ affected: a, treatment: treatment(config, a.live, a.kind) })));
+	const worst = mostSevere(
+		executedFirst(affected).map(a => ({ affected: a, treatment: treatment(config, a.live, a.kind) }))
+	);
 	const { label, harmful, note } = worst.treatment;
 	const message = lines(
 		`${label}: '${issue.variable}' overwrites the caller's variable of the same name`,
 		`Assigned without private, and run via call from ${callerPath}${extra}` +
-			(harmful ? `, which reads '${issue.variable}' afterwards.` : '.'),
+			(!harmful ? '.' : worst.affected.executed
+				? `, which runs '${issue.variable}' afterwards (spawn, call, execVM or exec), executing the overwritten value.`
+				: `, which reads '${issue.variable}' afterwards.`),
 		note(issue.variable),
 		`Call chain: ${formatChain(first.chain)}`
 	);
@@ -654,7 +663,7 @@ function scopeLeakDiagnostic(
 			const location = locate(a.callerKey, a.callSite.start, a.callSite.end);
 			return location && new vscode.DiagnosticRelatedInformation(
 				location,
-				`'${issue.variable}' is a local variable here (call chain: ${formatChain(a.chain)})${relatedNote(a.live, a.kind)}`
+				`'${issue.variable}' is a local variable here (call chain: ${formatChain(a.chain)})${relatedNote(a.live, a.kind, a.executed)}`
 			);
 		})
 		.filter((info): info is vscode.DiagnosticRelatedInformation => info !== undefined);
@@ -676,11 +685,14 @@ function leakingCallMark(
 	const variables = [...new Set(origins.map(origin => `'${origin.variable}'`))].join(', ');
 	const firstPath = vscode.workspace.asRelativePath(vscode.Uri.parse(origins[0].fileKey));
 	const worst = mostSevere(
-		origins.map(origin => ({ origin, treatment: treatment(config, origin.state === 'live', origin.kind) }))
+		executedFirst(origins).map(origin => ({ origin, treatment: treatment(config, origin.state === 'live', origin.kind) }))
 	);
 	const message = lines(
 		`${worst.treatment.label}: call ${call.callSite.label} overwrites ${variables} of this scope`,
 		`Assigned without private in ${firstPath}.`,
+		worst.treatment.harmful && worst.origin.executed
+			? `'${worst.origin.variable}' is run afterwards (spawn, call, execVM or exec), executing the overwritten value.`
+			: undefined,
 		worst.treatment.note(worst.origin.variable)
 	);
 
@@ -690,7 +702,7 @@ function leakingCallMark(
 			const via = origin.chain.length > 0 ? ` (via ${formatChain(origin.chain)})` : '';
 			return location && {
 				location,
-				message: `'${origin.variable}' assigned without private${via}${relatedNote(origin.state === 'live', origin.kind)}`
+				message: `'${origin.variable}' assigned without private${via}${relatedNote(origin.state === 'live', origin.kind, origin.executed)}`
 			};
 		})
 		.filter(info => info !== undefined);

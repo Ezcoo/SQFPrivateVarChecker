@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.0]
+
+- A scope leak whose overwritten variable is run after the call (`spawn _code`,
+  `call _code`, `execVM _code`, `exec _code`) now says so in its message, since the
+  caller then executes whatever the callee left in it.
+
 ## [0.6.0]
 
 - Fixed the Problems view listing only part of the issues, or none of them until it

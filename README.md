@@ -112,6 +112,11 @@ _count = count (player nearEntities 50);   // SCOPE LEAK: assigned without priva
     A file that is only run by `execVM`, `spawn` or an event handler takes its
     variables with it.
 
+  When the caller, or a function in between on the call chain, runs the overwritten
+  variable after the call (`spawn _code`, `call _code`, `execVM _code` or
+  `exec _code`), the message says so: the caller then runs the value the callee left
+  there, not its own.
+
   Two kinds of leak straight from the called function (not from further down the
   chain) are told apart from accidental ones:
   - **Same value** — the function only assigns what the call passes in for that

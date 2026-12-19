@@ -133,9 +133,11 @@ export interface FlowScope {
  * (`isNil "_a"`, `compile "..."`). A `call` has no name: its `offset` is that of the
  * `call` keyword, and it is either one of `callSites` or a callee that cannot be
  * followed (`call _param`, `call compile _string`); inline `call {...}` is not one.
+ * A read `executes` when it runs what the variable holds (`call _a`, `spawn _a`,
+ * `execVM _a`, `exec _a`).
  */
 export type FlowEvent =
-	| { kind: 'read' | 'assign' | 'declare'; name: string; offset: number; scope: number }
+	| { kind: 'read' | 'assign' | 'declare'; name: string; offset: number; scope: number; executes?: true }
 	| { kind: 'call'; offset: number; scope: number };
 
 export interface FlowFacts {
@@ -245,6 +247,8 @@ export const DEFAULT_MAGIC_VARIABLES = [
 ];
 
 const COMPILE_COMMANDS = new Set(['compile', 'compilefinal', 'compilescript']);
+/** Commands that run the code or script file their right-hand argument holds. */
+const EXECUTING_COMMANDS = new Set(['call', 'spawn', 'execvm', 'exec']);
 const PREPROCESS_COMMANDS = new Set(['preprocessfilelinenumbers', 'preprocessfile', 'loadfile']);
 /**
  * Commands whose `{...}` argument runs somewhere else than the current scope: in a
@@ -352,8 +356,8 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 	const events: FlowEvent[] = [];
 	const offsetAt = (index: number) => (index < tokens.length ? tokens[index].start : text.length);
 	const currentScope = () => scopes[scopes.length - 1].id;
-	const addEvent = (kind: 'read' | 'assign' | 'declare', name: string, offset: number) =>
-		events.push({ kind, name: name.toLowerCase(), offset, scope: currentScope() });
+	const addEvent = (kind: 'read' | 'assign' | 'declare', name: string, offset: number, executes = false) =>
+		events.push({ kind, name: name.toLowerCase(), offset, scope: currentScope(), ...(executes ? { executes: true as const } : {}) });
 	// A `for "_i"` variable belongs to the loop body, which has not been opened yet.
 	let pendingForVariable: string | undefined;
 	const occurrences: NameOccurrence[] = [];
@@ -650,7 +654,12 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 
 		const next = tokens[i + 1];
 		const isAssignment = next !== undefined && next.type === 'symbol' && next.value === '=';
-		addEvent(isAssignment ? 'assign' : 'read', token.value, isAssignment ? offsetAt(statementEnd(tokens, i)) : token.start);
+		if (isAssignment) {
+			addEvent('assign', token.value, offsetAt(statementEnd(tokens, i)));
+		} else {
+			const previous = tokens[i - 1];
+			addEvent('read', token.value, token.start, previous?.type === 'ident' && EXECUTING_COMMANDS.has(previous.value.toLowerCase()));
+		}
 		const argument = isAssignment ? readThisArgument(tokens, i + 2, statementEnd(tokens, i)) : undefined;
 		const guards = isAssignment ? guardsHere() : [];
 		if (isAssignment) {

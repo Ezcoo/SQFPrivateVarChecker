@@ -10,7 +10,11 @@ import { CallSite, FlowEvent, FlowFacts, FlowScope } from './analyzer';
 
 /** What becomes of the value a call leaves in a local variable, in the frame that made the call. */
 export type ValueAfterCall =
-	| { read: true }
+	| {
+			read: true;
+			/** Some read runs what it holds (`spawn _code`; see `FlowEvent`). */
+			executed: boolean;
+	  }
 	| {
 			read: false;
 			/** Indices into `callSites` of later calls made while the value is still there; their callees may read it. */
@@ -103,6 +107,14 @@ export function valueAfterCall(flow: FlowFacts, callSites: CallSite[], siteIndex
 		exited = scopes[s].exits !== undefined;
 	}
 
+	// Whether the value may be read afterwards, and whether such a read runs it.
+	let read = false;
+	let executed = false;
+	const noteRead = (event: FlowEvent) => {
+		read = true;
+		executed ||= event.kind === 'read' && event.executes === true;
+	};
+
 	// A read (or call) that one of this frame's own assignments always comes before sees
 	// that assignment's value instead: the assignment's block contains it, and it runs
 	// after the call, or earlier in the same round of the loop around the call.
@@ -119,11 +131,9 @@ export function valueAfterCall(flow: FlowFacts, callSites: CallSite[], siteIndex
 	if (loop !== undefined) {
 		const { statementStart, statementEnd } = scopes[loop];
 		const inLoop = (e: FlowEvent) => e.offset >= statementStart && e.offset <= statementEnd;
-		if (own.some(e => e.kind === 'read' && inLoop(e) && !reassigned(e))) {
-			return { read: true };
-		}
+		own.filter(e => e.kind === 'read' && inLoop(e) && !reassigned(e)).forEach(noteRead);
 		if (!noteCalls(statementStart, statementEnd, reassigned)) {
-			return { read: true };
+			read = true;
 		}
 	}
 
@@ -141,10 +151,10 @@ export function valueAfterCall(flow: FlowFacts, callSites: CallSite[], siteIndex
 			continue;
 		}
 		if (event.kind === 'read') {
-			if (reassigned(event)) {
-				continue;
+			if (!reassigned(event)) {
+				noteRead(event);
 			}
-			return { read: true };
+			continue;
 		}
 		if (event.kind === 'declare' && event.scope !== owner?.scope) {
 			shadows.push(event.scope);
@@ -160,7 +170,10 @@ export function valueAfterCall(flow: FlowFacts, callSites: CallSite[], siteIndex
 		}
 	}
 	if (!noteCalls(site.end, stop, event => elsewhere(event) || reassigned(event))) {
-		return { read: true };
+		read = true;
+	}
+	if (read) {
+		return { read: true, executed };
 	}
 
 	// A variable that is not this frame's own, or is assigned without `private` at the
