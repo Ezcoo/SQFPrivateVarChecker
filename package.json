@@ -22,8 +22,7 @@
     "SQF"
   ],
   "activationEvents": [
-    "onLanguage:sqf",
-    "workspaceContains:**/*.sqf"
+    "onLanguage:sqf"
   ],
   "main": "./dist/extension.js",
   "contributes": {
