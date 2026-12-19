@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
+	DIAGNOSTIC_CODE,
 	DIAGNOSTIC_CODE_SCOPE_LEAK,
 	DIAGNOSTIC_CODE_SCOPE_LEAK_INTENTIONAL,
 	DIAGNOSTIC_CODE_HIGH_RISK,
@@ -31,6 +32,8 @@ suite('extension', () => {
 	test('registers its commands', async () => {
 		const commands = await vscode.commands.getCommands(true);
 		assert.ok(commands.includes('sqf-private-variable-checker.checkWorkspace'));
+		assert.ok(commands.includes('sqf-private-variable-checker.checkWorkspaceDeep'));
+		assert.ok(commands.includes('sqf-private-variable-checker.checkWorkspaceShallow'));
 		assert.ok(commands.includes('sqf-private-variable-checker.checkFile'));
 	});
 
@@ -77,6 +80,38 @@ suite('extension', () => {
 			assert.ok(diagnostics[0].message.toLowerCase().includes('high risk'));
 		}
 	});
+
+	test('switching scan modes replaces scope leaks with missing-private diagnostics and back', async () => {
+		const config = vscode.workspace.getConfiguration('sqfPrivateVariableChecker');
+		const previous = config.inspect<string>('scanMode')?.globalValue;
+		try {
+			await config.update('scanMode', 'deep', vscode.ConfigurationTarget.Global);
+			const caller = await vscode.workspace.openTextDocument({
+				language: 'sqf',
+				content: 'private _scanModeValue = 0;\nhint str _scanModeValue;\ncall TAG_fnc_scanMode;\nhint str _scanModeValue;\n'
+			});
+			await vscode.window.showTextDocument(caller);
+			const callee = await vscode.workspace.openTextDocument({
+				language: 'sqf',
+				content: 'TAG_fnc_scanMode = { _scanModeValue = 1; };\n'
+			});
+			await vscode.window.showTextDocument(callee);
+
+			const codes = async (code: string) => (await waitForDiagnostics(callee.uri, 4000, code)).map(diagnosticCode);
+			assert.deepStrictEqual(await codes(DIAGNOSTIC_CODE_SCOPE_LEAK), [DIAGNOSTIC_CODE_SCOPE_LEAK]);
+			assert.strictEqual((await callSiteMarks(caller.uri)).length, 1);
+
+			await config.update('scanMode', 'shallow', vscode.ConfigurationTarget.Global);
+			assert.deepStrictEqual(await codes(DIAGNOSTIC_CODE), [DIAGNOSTIC_CODE]);
+			assert.deepStrictEqual(await callSiteMarks(caller.uri), []);
+
+			await config.update('scanMode', 'deep', vscode.ConfigurationTarget.Global);
+			assert.deepStrictEqual(await codes(DIAGNOSTIC_CODE_SCOPE_LEAK), [DIAGNOSTIC_CODE_SCOPE_LEAK]);
+			assert.strictEqual((await callSiteMarks(caller.uri)).length, 1);
+		} finally {
+			await config.update('scanMode', previous, vscode.ConfigurationTarget.Global);
+		}
+	}).timeout(15000);
 });
 
 suite('minimumSeverity reset', () => {

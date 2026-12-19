@@ -24,10 +24,16 @@ _count = count (player nearEntities 50);   // SCOPE LEAK: assigned without priva
 
 ## Features
 
+- **Scan modes** — Deep (default) checks for missing `private`, cross-file name
+  collisions, and scope leaks. Shallow checks each file for missing `private`,
+  with workspace-wide checks on request. Open the Command Palette (`Ctrl+Shift+P`)
+  and choose `SQF: Deep Scan Workspace` or `SQF: Shallow Scan Workspace`. Live
+  diagnostics use the selected mode in that window. `sqfPrivateVariableChecker.scanMode`
+  sets the default for new windows.
 - **Live diagnostics** — squiggles appear in `.sqf` files as you type, with the results
   in the Problems panel.
-- **Recursive workspace scan** — `SQF: Check Workspace for Non-Private Local Variables`
-  walks every `.sqf` file in the workspace, reports progress, and writes a per-file
+- **Recursive workspace scan** — either workspace scan command walks the matching
+  `.sqf` files, reports progress, and writes a per-file
   summary to the *SQF Private Variable Checker* output channel.
 - **Quick fix** — `Declare '_myVariable' private` inserts the missing keyword; a second action
   fixes every occurrence in the file at once.
@@ -253,7 +259,8 @@ declare the variable `private` there.
 
 | Command | Description |
 | --- | --- |
-| `SQF: Check Workspace for Non-Private Local Variables` | Recursive scan of the whole workspace |
+| `SQF: Deep Scan Workspace` | Scan the workspace for missing `private`, cross-file name collisions, and scope leaks |
+| `SQF: Shallow Scan Workspace` | Check each matching file for missing `private` |
 | `SQF: Check Current File for Non-Private Local Variables` | Re-check the active editor |
 | `SQF: Clear Non-Private Local Variable Diagnostics` | Empty the Problems panel |
 
@@ -262,6 +269,7 @@ declare the variable `private` there.
 | Setting | Default | Description |
 | --- | --- | --- |
 | `sqfPrivateVariableChecker.enable` | `true` | Turn the checker off entirely |
+| `sqfPrivateVariableChecker.scanMode` | `deep` | `deep` enables cross-file analysis. `shallow` checks each file independently for missing `private` |
 | `sqfPrivateVariableChecker.include` | `**/*.sqf` | Files included in a workspace scan |
 | `sqfPrivateVariableChecker.exclude` | `["**/node_modules/**", "**/.git/**"]` | Files excluded from a workspace scan |
 | `sqfPrivateVariableChecker.severity` | `information` | Severity for a plain missing-private variable: `error`, `warning`, `information` or `hint` |
@@ -290,7 +298,7 @@ Press `F5` to launch the Extension Development Host, then open `examples/sample.
 `examples/sample2.sqf` and `examples/sample3.sqf` to see the checker at work,
 including the duplicate-name case (`_index`, missing private in one file only) and
 the high-risk case (`_speed`, missing private in two files at once). Run
-`SQF: Check Workspace` with the `examples` folder open to see a scope leak:
+`SQF: Deep Scan Workspace` with the `examples` folder open to see a scope leak:
 `examples/sample4.sqf` calls `TAG_fnc_countNearby` (declared in
 `examples/description.ext`), which overwrites its `_count`.
 

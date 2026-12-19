@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import {
 	analyzeFile,
+	analyzeShallow,
 	CallSite,
 	CodeBlock,
 	CodeFunction,
@@ -11,7 +12,7 @@ import {
 } from './analyzer/analyzer';
 import { CallSiteMark, CallSiteMarks } from './callSiteMarks';
 import { expandIncludes, parseCfgFunctions } from './analyzer/functionConfig';
-import { CheckerConfig, readConfig } from './config';
+import { CheckerConfig } from './config';
 import { MissionRoots } from './missions';
 import { AffectedCaller, findScopeLeaks, FunctionSource, LeakingCall, LeakKind, ScopeLeakResult } from './scopeLeaks';
 import { WorkspaceVariableIndex } from './workspaceIndex';
@@ -125,12 +126,14 @@ export class SqfDiagnostics implements vscode.Disposable {
 	private publishTimer: NodeJS.Timeout | undefined;
 	/** How many `hold`s are in effect; nothing is published while there are any. */
 	private holds = 0;
+	private resetController = new AbortController();
 
-	constructor() {
+	constructor(private readonly getConfig: (uri: vscode.Uri) => CheckerConfig) {
 		this.collection = vscode.languages.createDiagnosticCollection('sqf-private-variables');
 	}
 
 	dispose(): void {
+		this.resetController.abort();
 		clearTimeout(this.leakTimer);
 		clearTimeout(this.publishTimer);
 		this.collection.dispose();
@@ -138,7 +141,10 @@ export class SqfDiagnostics implements vscode.Disposable {
 	}
 
 	clear(): void {
+		this.resetController.abort();
+		this.resetController = new AbortController();
 		clearTimeout(this.leakTimer);
+		this.leakTimer = undefined;
 		clearTimeout(this.publishTimer);
 		this.publishTimer = undefined;
 		this.pending.clear();
@@ -151,6 +157,11 @@ export class SqfDiagnostics implements vscode.Disposable {
 		this.index.clear();
 		this.missions.clear();
 		this.leaks = NO_LEAKS;
+	}
+
+	/** Cancel scans started before the diagnostics were cleared or disposed. */
+	get resetSignal(): AbortSignal {
+		return this.resetController.signal;
 	}
 
 	/** How many of this extension's diagnostics are currently shown for `uri`. */
@@ -244,6 +255,7 @@ export class SqfDiagnostics implements vscode.Disposable {
 	 * `CfgFunctions.hpp` on disk, and in the files it `#include`s.
 	 */
 	async refreshFunctionConfig(uri: vscode.Uri): Promise<void> {
+		const signal = this.resetSignal;
 		const read = async (path: string) => {
 			try {
 				return decode(await vscode.workspace.fs.readFile(uri.with({ path })));
@@ -252,6 +264,9 @@ export class SqfDiagnostics implements vscode.Disposable {
 			}
 		};
 		const { text, included } = await expandIncludes(decode(await vscode.workspace.fs.readFile(uri)), uri.path, read);
+		if (signal.aborted) {
+			return;
+		}
 		const bareTags = uri.path.toLowerCase().endsWith('.hpp');
 		const functions = parseCfgFunctions(text, bareTags).map(fn => ({ ...fn, definedIn: uri.path }));
 		this.configFunctions.set(uri.toString(), functions);
@@ -280,7 +295,7 @@ export class SqfDiagnostics implements vscode.Disposable {
 		if (changed) {
 			for (const key of this.files.keys()) {
 				const fileUri = vscode.Uri.parse(key);
-				this.emit(fileUri, readConfig(fileUri));
+				this.emit(fileUri, this.getConfig(fileUri));
 			}
 			this.scheduleScopeLeaks();
 		}
@@ -300,6 +315,10 @@ export class SqfDiagnostics implements vscode.Disposable {
 	flushScopeLeaks(): void {
 		clearTimeout(this.leakTimer);
 		this.leakTimer = undefined;
+		if (this.files.size === 0) {
+			this.leaks = NO_LEAKS;
+			return;
+		}
 
 		const functions: FunctionSource[] = [];
 		for (const list of this.configFunctions.values()) {
@@ -315,7 +334,7 @@ export class SqfDiagnostics implements vscode.Disposable {
 		for (const key of this.files.keys()) {
 			if (leakSignature(previous, key) !== leakSignature(this.leaks, key)) {
 				const uri = vscode.Uri.parse(key);
-				this.emit(uri, readConfig(uri));
+				this.emit(uri, this.getConfig(uri));
 			}
 		}
 	}
@@ -335,7 +354,7 @@ export class SqfDiagnostics implements vscode.Disposable {
 			return 0;
 		}
 
-		const config = readConfig(document.uri);
+		const config = this.getConfig(document.uri);
 		if (!config.enable) {
 			this.forget(document.uri);
 			return 0;
@@ -351,6 +370,7 @@ export class SqfDiagnostics implements vscode.Disposable {
 			return 0;
 		}
 
+		const signal = this.resetSignal;
 		const openDocument = vscode.workspace.textDocuments.find(
 			document => document.uri.toString() === uri.toString()
 		);
@@ -359,10 +379,19 @@ export class SqfDiagnostics implements vscode.Disposable {
 			? openDocument.getText()
 			: new TextDecoder().decode(await vscode.workspace.fs.readFile(uri));
 
-		return this.check(uri, text, config);
+		return signal.aborted ? 0 : this.check(uri, text, config);
 	}
 
 	private check(uri: vscode.Uri, text: string, config: CheckerConfig): number {
+		if (config.scanMode === 'shallow') {
+			const positionAt = createPositionMapper(text);
+			const diagnostics = config.severity <= config.minimumSeverity
+				? analyzeShallow(text, config).map(issue => toDiagnostic(issue, toRange(positionAt, issue), config))
+				: [];
+			this.show(uri, diagnostics);
+			return diagnostics.length;
+		}
+
 		const key = uri.toString();
 		const result = analyzeFile(text, config);
 		this.files.set(key, {
@@ -403,10 +432,11 @@ export class SqfDiagnostics implements vscode.Disposable {
 		const key = uri.toString();
 		this.show(uri, []);
 		this.callMarks.delete(uri);
-		this.files.delete(key);
-		const changedNames = this.index.remove(key);
-		this.recheckAffected(changedNames, key);
-		this.scheduleScopeLeaks();
+		if (this.files.delete(key)) {
+			const changedNames = this.index.remove(key);
+			this.recheckAffected(changedNames, key);
+			this.scheduleScopeLeaks();
+		}
 	}
 
 	/**
@@ -483,7 +513,7 @@ export class SqfDiagnostics implements vscode.Disposable {
 			const affected = [...state.nonPrivateNames].some(name => changedNames.has(name));
 			if (affected) {
 				const uri = vscode.Uri.parse(key);
-				this.emit(uri, readConfig(uri));
+				this.emit(uri, this.getConfig(uri));
 			}
 		}
 	}
@@ -723,8 +753,8 @@ function toDiagnostic(
 	issue: SqfIssue,
 	range: vscode.Range,
 	config: CheckerConfig,
-	otherFiles: string[],
-	otherNonPrivateFiles: string[]
+	otherFiles: string[] = [],
+	otherNonPrivateFiles: string[] = []
 ): vscode.Diagnostic {
 	// otherNonPrivateFiles is a subset of otherFiles, so check it first: two or more
 	// files all missing private is strictly worse than one missing private while the

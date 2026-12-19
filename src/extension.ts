@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { CONFIG_SECTION, readConfig } from './config';
+import { CheckerConfig, CONFIG_SECTION, readConfig } from './config';
 import { isFunctionConfigFile, isSqfDocument, SqfDiagnostics } from './diagnostics';
 import { MissionRoots } from './missions';
 import { CallSiteMark } from './callSiteMarks';
@@ -19,7 +19,12 @@ export interface SqfCheckerApi {
 }
 
 export function activate(context: vscode.ExtensionContext): SqfCheckerApi {
-	const diagnostics = new SqfDiagnostics();
+	let selectedScanMode: CheckerConfig['scanMode'] | undefined;
+	const getConfig = (scope?: vscode.ConfigurationScope) => {
+		const config = readConfig(scope);
+		return { ...config, scanMode: selectedScanMode ?? config.scanMode };
+	};
+	const diagnostics = new SqfDiagnostics(getConfig);
 	const output = vscode.window.createOutputChannel('SQF Private Variable Checker');
 	context.subscriptions.push(diagnostics, output);
 
@@ -56,15 +61,18 @@ export function activate(context: vscode.ExtensionContext): SqfCheckerApi {
 			}
 		}),
 		vscode.workspace.onDidChangeTextDocument(event => {
-			if (isSqfDocument(event.document) && readConfig(event.document.uri).checkOnType) {
+			if (isSqfDocument(event.document) && getConfig(event.document.uri).checkOnType) {
 				scheduleCheck(event.document);
 			}
 		}),
 		vscode.workspace.onDidChangeConfiguration(event => {
 			if (event.affectsConfiguration(CONFIG_SECTION)) {
+				if (event.affectsConfiguration(`${CONFIG_SECTION}.scanMode`)) {
+					selectedScanMode = undefined;
+				}
 				diagnostics.clear();
 				refreshAllOpenDocuments();
-				void indexWorkspaceQuietly(diagnostics);
+				void indexWorkspaceQuietly(diagnostics, getConfig());
 			}
 		})
 	);
@@ -73,13 +81,19 @@ export function activate(context: vscode.ExtensionContext): SqfCheckerApi {
 	// not just the ones currently open, so keep files that are only touched on disk
 	// (created, edited outside VS Code, or already present at startup) in the index too.
 	const watcher = vscode.workspace.createFileSystemWatcher('**/*.sqf');
+	const refreshIndexedFile = (uri: vscode.Uri) => {
+		const config = getConfig(uri);
+		if (config.scanMode === 'deep') {
+			void diagnostics.refreshFile(uri, config);
+		}
+	};
 	context.subscriptions.push(
 		watcher,
-		watcher.onDidCreate(uri => void diagnostics.refreshFile(uri, readConfig(uri))),
+		watcher.onDidCreate(refreshIndexedFile),
 		watcher.onDidChange(uri => {
 			// Open documents are already re-checked by onDidChangeTextDocument/onDidSaveTextDocument.
 			if (!vscode.workspace.textDocuments.some(document => document.uri.toString() === uri.toString())) {
-				void diagnostics.refreshFile(uri, readConfig(uri));
+				refreshIndexedFile(uri);
 			}
 		}),
 		watcher.onDidDelete(uri => diagnostics.delete(uri))
@@ -88,10 +102,18 @@ export function activate(context: vscode.ExtensionContext): SqfCheckerApi {
 	// Functions declared in CfgFunctions, for following `call` chains across files.
 	const configWatcher = vscode.workspace.createFileSystemWatcher(CONFIG_INCLUDE_GLOB);
 	const refreshConfig = (uri: vscode.Uri) => {
-		diagnostics.refreshFunctionConfig(uri).catch(() => diagnostics.deleteFunctionConfig(uri));
+		const signal = diagnostics.resetSignal;
+		diagnostics.refreshFunctionConfig(uri).catch(() => {
+			if (!signal.aborted) {
+				diagnostics.deleteFunctionConfig(uri);
+			}
+		});
 	};
 	// A config itself, or a file some config includes.
 	const refreshConfigs = (uri: vscode.Uri) => {
+		if (getConfig().scanMode === 'shallow') {
+			return;
+		}
 		if (isFunctionConfigFile(uri)) {
 			refreshConfig(uri);
 		}
@@ -109,10 +131,15 @@ export function activate(context: vscode.ExtensionContext): SqfCheckerApi {
 
 	// Mission folders, so that several missions in one workspace are kept apart.
 	const missionWatcher = vscode.workspace.createFileSystemWatcher(MISSION_MARKER_GLOB, false, true, false);
+	const updateMission = (uri: vscode.Uri, exists: boolean) => {
+		if (getConfig().scanMode === 'deep') {
+			diagnostics.setMissionMarker(uri, exists);
+		}
+	};
 	context.subscriptions.push(
 		missionWatcher,
-		missionWatcher.onDidCreate(uri => diagnostics.setMissionMarker(uri, true)),
-		missionWatcher.onDidDelete(uri => diagnostics.setMissionMarker(uri, false))
+		missionWatcher.onDidCreate(uri => updateMission(uri, true)),
+		missionWatcher.onDidDelete(uri => updateMission(uri, false))
 	);
 
 	context.subscriptions.push(
@@ -123,10 +150,25 @@ export function activate(context: vscode.ExtensionContext): SqfCheckerApi {
 		)
 	);
 
+	const scanWorkspace = async (mode?: CheckerConfig['scanMode']) => {
+		if (!vscode.workspace.workspaceFolders?.length) {
+			vscode.window.showInformationMessage('Open a folder or workspace to scan for .sqf files.');
+			return;
+		}
+		const config = getConfig();
+		if (!config.enable) {
+			vscode.window.showWarningMessage(`${CONFIG_SECTION}.enable is false, so no files were checked.`);
+			return;
+		}
+
+		selectedScanMode = mode ?? selectedScanMode;
+		await checkWorkspace(diagnostics, output, { ...config, scanMode: mode ?? config.scanMode });
+	};
+
 	context.subscriptions.push(
-		vscode.commands.registerCommand('sqf-private-variable-checker.checkWorkspace', () =>
-			checkWorkspace(diagnostics, output)
-		),
+		vscode.commands.registerCommand('sqf-private-variable-checker.checkWorkspace', () => scanWorkspace()),
+		vscode.commands.registerCommand('sqf-private-variable-checker.checkWorkspaceDeep', () => scanWorkspace('deep')),
+		vscode.commands.registerCommand('sqf-private-variable-checker.checkWorkspaceShallow', () => scanWorkspace('shallow')),
 		vscode.commands.registerCommand('sqf-private-variable-checker.checkFile', () => {
 			const editor = vscode.window.activeTextEditor;
 			if (!editor || !isSqfDocument(editor.document)) {
@@ -146,7 +188,7 @@ export function activate(context: vscode.ExtensionContext): SqfCheckerApi {
 	);
 
 	refreshAllOpenDocuments();
-	void indexWorkspaceQuietly(diagnostics);
+	void indexWorkspaceQuietly(diagnostics, getConfig());
 	// After the configuration listener above, so a reset re-checks everything.
 	void resetMinimumSeverityOnce(context);
 
@@ -192,7 +234,11 @@ export async function resetMinimumSeverityOnce(context: vscode.ExtensionContext)
  * first pass already keeps missions apart.
  */
 async function indexMissions(diagnostics: SqfDiagnostics, exclude: string | null): Promise<void> {
+	const signal = diagnostics.resetSignal;
 	const files = await vscode.workspace.findFiles(MISSION_MARKER_GLOB, exclude ?? undefined);
+	if (signal.aborted) {
+		return;
+	}
 	for (const uri of files.filter(uri => MissionRoots.isMarker(uri.path))) {
 		diagnostics.setMissionMarker(uri, true);
 	}
@@ -200,8 +246,12 @@ async function indexMissions(diagnostics: SqfDiagnostics, exclude: string | null
 
 /** Reads every `description.ext`, `config.cpp` and `CfgFunctions.hpp` in the workspace. */
 async function indexFunctionConfigs(diagnostics: SqfDiagnostics, exclude: string | null): Promise<void> {
+	const signal = diagnostics.resetSignal;
 	const files = await vscode.workspace.findFiles(FUNCTION_CONFIG_GLOB, exclude ?? undefined);
 	for (const uri of files.filter(isFunctionConfigFile)) {
+		if (signal.aborted) {
+			return;
+		}
 		try {
 			await diagnostics.refreshFunctionConfig(uri);
 		} catch {
@@ -214,22 +264,28 @@ async function indexFunctionConfigs(diagnostics: SqfDiagnostics, exclude: string
  * Scans every matching file in the background so the cross-file duplicate-name check
  * (`flagDuplicateLocalNames`) has something to compare against from the start, rather
  * than only ever seeing files the user happens to open. Silent by design: unlike
- * `SQF: Check Workspace`, this is not a user-initiated action.
+ * the workspace scan commands, this is not a user-initiated action.
  */
-async function indexWorkspaceQuietly(diagnostics: SqfDiagnostics): Promise<void> {
+async function indexWorkspaceQuietly(diagnostics: SqfDiagnostics, config: CheckerConfig): Promise<void> {
 	if (!vscode.workspace.workspaceFolders?.length) {
 		return;
 	}
 
-	const config = readConfig();
-	if (!config.enable || (!config.flagDuplicateLocalNames && !config.detectScopeLeaks)) {
+	if (!config.enable || config.scanMode === 'shallow' || (!config.flagDuplicateLocalNames && !config.detectScopeLeaks)) {
 		return;
 	}
 
+	const signal = diagnostics.resetSignal;
 	let files: vscode.Uri[];
 	try {
 		await indexMissions(diagnostics, config.exclude);
+		if (signal.aborted) {
+			return;
+		}
 		await indexFunctionConfigs(diagnostics, config.exclude);
+		if (signal.aborted) {
+			return;
+		}
 		files = await vscode.workspace.findFiles(config.include, config.exclude ?? undefined);
 	} catch {
 		return;
@@ -238,61 +294,70 @@ async function indexWorkspaceQuietly(diagnostics: SqfDiagnostics): Promise<void>
 	diagnostics.hold();
 	try {
 		for (const uri of files) {
+			if (signal.aborted) {
+				return;
+			}
 			try {
 				await diagnostics.refreshFile(uri, config);
 			} catch {
 				// Best-effort background indexing; one unreadable file should not stop the rest.
 			}
 		}
-		diagnostics.flushScopeLeaks();
+		if (!signal.aborted) {
+			diagnostics.flushScopeLeaks();
+		}
 	} finally {
 		diagnostics.release();
 	}
 }
 
-async function checkWorkspace(diagnostics: SqfDiagnostics, output: vscode.OutputChannel): Promise<void> {
-	if (!vscode.workspace.workspaceFolders?.length) {
-		vscode.window.showInformationMessage('Open a folder or workspace to scan for .sqf files.');
-		return;
-	}
-
-	const config = readConfig();
-	if (!config.enable) {
-		vscode.window.showWarningMessage(
-			`${CONFIG_SECTION}.enable is false, so no files were checked.`
-		);
-		return;
-	}
-
+async function checkWorkspace(
+	diagnostics: SqfDiagnostics,
+	output: vscode.OutputChannel,
+	config: CheckerConfig
+): Promise<void> {
+	const mode = config.scanMode === 'deep' ? 'Deep' : 'Shallow';
 	await vscode.window.withProgress(
 		{
 			location: vscode.ProgressLocation.Notification,
-			title: 'Checking .sqf files for non-private local variables',
+			title: `${mode} scan for non-private local variables`,
 			cancellable: true
 		},
 		async (progress, token) => {
 			diagnostics.clear();
+			const signal = diagnostics.resetSignal;
 
 			const files = await vscode.workspace.findFiles(config.include, config.exclude ?? undefined);
+			if (signal.aborted) {
+				return;
+			}
 			if (files.length === 0) {
 				vscode.window.showInformationMessage(`No files matched '${config.include}'.`);
 				return;
 			}
 
 			output.clear();
-			output.appendLine(`Scanning ${files.length} file(s) matching '${config.include}'...`);
+			output.appendLine(`${mode} scan of ${files.length} file(s) matching '${config.include}'...`);
 
 			let issueCount = 0;
 			let fileCount = 0;
 			let checked = 0;
 
-			await indexMissions(diagnostics, config.exclude);
-			await indexFunctionConfigs(diagnostics, config.exclude);
+			if (config.scanMode === 'deep') {
+				await indexMissions(diagnostics, config.exclude);
+				if (signal.aborted) {
+					return;
+				}
+				await indexFunctionConfigs(diagnostics, config.exclude);
+			}
 
 			const scanned: vscode.Uri[] = [];
 			diagnostics.hold();
 			try {
 				for (const uri of files) {
+					if (signal.aborted) {
+						return;
+					}
 					if (token.isCancellationRequested) {
 						break;
 					}
@@ -311,8 +376,13 @@ async function checkWorkspace(diagnostics: SqfDiagnostics, output: vscode.Output
 					});
 				}
 
+				if (signal.aborted) {
+					return;
+				}
 				// Scope leaks follow calls between files, so they are only complete once every file is in.
-				diagnostics.flushScopeLeaks();
+				if (config.scanMode === 'deep') {
+					diagnostics.flushScopeLeaks();
+				}
 			} finally {
 				diagnostics.release();
 			}

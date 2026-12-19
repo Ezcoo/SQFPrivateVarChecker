@@ -218,12 +218,6 @@ export interface AnalyzeResult {
 	flow: FlowFacts;
 }
 
-/** One place in the file where a name first becomes a local variable in some scope. */
-interface NameOccurrence {
-	name: string;
-	isPrivate: boolean;
-}
-
 /**
  * Variables the engine puts into scope for us. They are private already, so
  * writing `private _x` inside a `forEach` would be a bug, not a fix.
@@ -330,6 +324,14 @@ export function analyze(text: string, options: AnalyzerOptions = {}): SqfIssue[]
 }
 
 export function analyzeFile(text: string, options: AnalyzerOptions = {}): AnalyzeResult {
+	return inspectFile(text, options, true);
+}
+
+export function analyzeShallow(text: string, options: AnalyzerOptions = {}): SqfIssue[] {
+	return inspectFile(text, options, false).issues;
+}
+
+function inspectFile(text: string, options: AnalyzerOptions, collectFlow: boolean): AnalyzeResult {
 	const comments: Comment[] = [];
 	const tokens = tokenize(text, comments);
 	const magic = new Set(
@@ -360,7 +362,7 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 		events.push({ kind, name: name.toLowerCase(), offset, scope: currentScope(), ...(executes ? { executes: true as const } : {}) });
 	// A `for "_i"` variable belongs to the loop body, which has not been opened yet.
 	let pendingForVariable: string | undefined;
-	const occurrences: NameOccurrence[] = [];
+	const privateNames = new Set<string>();
 	const callSites: CallSite[] = [];
 	const compiledFunctions: CompiledFunction[] = [];
 	const codeFunctions: CodeFunction[] = [];
@@ -376,12 +378,15 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 	// `call _fnc` sites, resolved once every assignment to `_fnc` is known.
 	const localCalls: { site: Omit<CallSite, 'target'>; name: string }[] = [];
 
-	// `until`: the token index where the statement that creates the variable ends.
-	const markDeclared = (name: string, until: number) => {
+	// An assignment without `private` still introduces a name for later assignments.
+	// Deep analysis also records where the creating statement finishes.
+	const markDeclared = (name: string, until?: number) => {
 		const scope = scopes[scopes.length - 1];
 		scope.names.add(name.toLowerCase());
-		scope.nonPrivate.add(name.toLowerCase());
-		scope.pending.set(name.toLowerCase(), until);
+		if (until !== undefined) {
+			scope.nonPrivate.add(name.toLowerCase());
+			scope.pending.set(name.toLowerCase(), until);
+		}
 	};
 
 	// Used for `private`/`params`/`for` declarations. Only the first time a scope
@@ -395,7 +400,9 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 			if (until !== undefined) {
 				scope.pending.set(lower, until);
 			}
-			occurrences.push({ name, isPrivate: true });
+			if (collectFlow) {
+				privateNames.add(lower);
+			}
 		}
 	};
 	const isDeclared = (name: string) => {
@@ -495,9 +502,13 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 			if (token.value === '{') {
 				const detached = opensDetachedBlock(tokens[i - 1], arrays);
 				const codeBlock = codeBlockStarts.get(i);
-				const repeats = !detached && mayRepeat(tokens, i, arrays);
-				const alternative = detached ? {} : readAlternative(tokens, i, arrays, arrayStarts, flowScopes[currentScope()]);
-				const guard = detached ? undefined : readCaseGuard(tokens, i, scopes[scopes.length - 1].brace, thisScope());
+				const repeats = collectFlow && !detached && mayRepeat(tokens, i, arrays);
+				const alternative = collectFlow && !detached
+					? readAlternative(tokens, i, arrays, arrayStarts, flowScopes[currentScope()])
+					: {};
+				const guard = collectFlow && !detached
+					? readCaseGuard(tokens, i, scopes[scopes.length - 1].brace, thisScope())
+					: undefined;
 				flowScopes.push({
 					parent: currentScope(),
 					start: token.start,
@@ -542,7 +553,7 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 
 		// Strings that declare something (`private "_a"`, `params [...]`, `for "_i"`) are
 		// consumed below; any other mention of a local variable may be a read.
-		if (token.type === 'string') {
+		if (collectFlow && token.type === 'string') {
 			for (const [name] of token.value.matchAll(LOCAL_NAME_IN_STRING)) {
 				if (!magic.has(name.toLowerCase())) {
 					addEvent('read', name, token.start);
@@ -558,14 +569,17 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 		const lower = token.value.toLowerCase();
 		// Declarations and assignments take effect once their statement has run.
 		const declareHere = (name: string) => {
-			declare(name, statementEnd(tokens, i));
-			addEvent('declare', name, offsetAt(statementEnd(tokens, i)));
+			const until = collectFlow ? statementEnd(tokens, i) : undefined;
+			declare(name, until);
+			if (until !== undefined) {
+				addEvent('declare', name, offsetAt(until));
+			}
 		};
 
 		if (lower === 'private') {
 			const declared = tokens[i + 1];
 			i = consumePrivate(tokens, i, declareHere);
-			if (declared?.type === 'ident' && tokens[i] === declared && tokens[i + 1]?.value === '=') {
+			if (collectFlow && declared?.type === 'ident' && tokens[i] === declared && tokens[i + 1]?.value === '=') {
 				recordAssignment(declared.value, i + 2, readThisArgument(tokens, i + 2, statementEnd(tokens, i)));
 			}
 			continue;
@@ -579,7 +593,9 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 				const ofThis = previous === undefined || (previous.type === 'symbol' && ARGUMENT_BOUNDARIES.has(previous.value));
 				i = declareStringsInArray(tokens, i + 1, (name, position) => {
 					declareHere(name);
-					recordAssignment(name, i, ofThis ? position : undefined);
+					if (collectFlow) {
+						recordAssignment(name, i, ofThis ? position : undefined);
+					}
 				});
 			}
 			continue;
@@ -589,13 +605,15 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 			const next = tokens[i + 1];
 			if (next && next.type === 'string' && isLocalVariableName(next.value)) {
 				declare(next.value);
-				pendingForVariable = next.value;
+				if (collectFlow) {
+					pendingForVariable = next.value;
+				}
 				i++;
 			}
 			continue;
 		}
 
-		if (lower === 'call') {
+		if (collectFlow && lower === 'call') {
 			const owners = visibleOwners(i);
 			const site = {
 				start: token.start,
@@ -628,7 +646,7 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 			continue;
 		}
 
-		if (COMPILE_COMMANDS.has(lower)) {
+		if (collectFlow && COMPILE_COMMANDS.has(lower)) {
 			const name = definedFunctionName(tokens, i);
 			const compiled = readCompiledPath(tokens, i);
 			if (name && compiled) {
@@ -640,7 +658,7 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 		// `TAG_fnc_foo = {...}`, `TAG_fnc_foo = compileFinal {...}` and
 		// `missionNamespace setVariable ["TAG_fnc_foo", {...}]` define a function; its body
 		// only runs when it is called.
-		const definition = readCodeFunctionDefinition(tokens, i);
+		const definition = collectFlow ? readCodeFunctionDefinition(tokens, i) : undefined;
 		if (definition) {
 			codeBlocks.push({ writes: [] });
 			codeBlockStarts.set(definition.brace, codeBlocks.length - 1);
@@ -654,15 +672,11 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 
 		const next = tokens[i + 1];
 		const isAssignment = next !== undefined && next.type === 'symbol' && next.value === '=';
-		if (isAssignment) {
-			addEvent('assign', token.value, offsetAt(statementEnd(tokens, i)));
-		} else {
-			const previous = tokens[i - 1];
-			addEvent('read', token.value, token.start, previous?.type === 'ident' && EXECUTING_COMMANDS.has(previous.value.toLowerCase()));
-		}
-		const argument = isAssignment ? readThisArgument(tokens, i + 2, statementEnd(tokens, i)) : undefined;
-		const guards = isAssignment ? guardsHere() : [];
-		if (isAssignment) {
+		const until = collectFlow && isAssignment ? statementEnd(tokens, i) : undefined;
+		const argument = until === undefined ? undefined : readThisArgument(tokens, i + 2, until);
+		const guards = until === undefined ? [] : guardsHere();
+		if (until !== undefined) {
+			addEvent('assign', token.value, offsetAt(until));
 			recordAssignment(token.value, i + 2, argument);
 
 			// Inside a code block, anything the block does not declare itself reaches
@@ -683,9 +697,12 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 					pendingGuards.set(write, guards);
 				}
 			}
+		} else if (collectFlow) {
+			const previous = tokens[i - 1];
+			addEvent('read', token.value, token.start, previous?.type === 'ident' && EXECUTING_COMMANDS.has(previous.value.toLowerCase()));
 		}
 		if (isAssignment && !isDeclared(token.value)) {
-			pendingGuards.set(issues[issues.push({
+			const issue: SqfIssue = {
 				variable: token.value,
 				start: token.start,
 				end: token.end,
@@ -693,11 +710,14 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 				kind: 'missing-private',
 				reachesCaller: !isDetached(),
 				...optional('argument', argument)
-			}) - 1], guards);
+			};
+			issues.push(issue);
+			if (guards.length > 0) {
+				pendingGuards.set(issue, guards);
+			}
 			// Record it so the same variable is reported once per scope rather
 			// than on every following assignment.
-			markDeclared(token.value, statementEnd(tokens, i));
-			occurrences.push({ name: token.value, isPrivate: false });
+			markDeclared(token.value, until);
 		}
 	}
 
@@ -735,14 +755,8 @@ export function analyzeFile(text: string, options: AnalyzerOptions = {}): Analyz
 		block.writes = block.writes.filter(write => !isShared(write));
 	}
 
-	const privateNames = new Set<string>();
-	for (const occurrence of occurrences) {
-		if (occurrence.isPrivate) {
-			privateNames.add(occurrence.name.toLowerCase());
-		}
-	}
 	// Every non-private occurrence is an issue.
-	const nonPrivateNames = new Set(reported.map(issue => issue.variable.toLowerCase()));
+	const nonPrivateNames = new Set(collectFlow ? reported.map(issue => issue.variable.toLowerCase()) : []);
 
 	// `call _fnc` is only followed when `_fnc` is assigned exactly once in the file, so
 	// there is no doubt about what it holds.

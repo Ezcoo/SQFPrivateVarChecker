@@ -1,10 +1,27 @@
 import * as assert from 'assert';
-import { analyze, analyzeFile } from '../analyzer/analyzer';
+import { analyze, analyzeFile, analyzeShallow } from '../analyzer/analyzer';
 import { tokenize } from '../analyzer/tokenizer';
 
 function names(source: string): string[] {
 	return analyze(source).map(issue => issue.variable);
 }
+
+test('shallow analysis checks declarations and respects shared names', () => {
+	const source = [
+		'private ["_local"];',
+		'params [["_argument", 0]];',
+		'for "_counter" from 0 to 1 do { _counter = 1; };',
+		'if (true) then { _local = _argument; _missing = 1; _missing = 2; };',
+		'TAG_fnc_example = {',
+		'  // sqf-private: shared _shared',
+		'  _shared = 3;',
+		'  _alsoMissing = _this select 0;',
+		'};'
+	].join('\n');
+	const issues = analyzeShallow(source);
+	assert.deepStrictEqual(issues.map(issue => issue.variable), ['_missing', '_alsoMissing']);
+	assert.ok(issues.every(issue => issue.argument === undefined));
+});
 
 suite('tokenizer', () => {
 	test('drops line and block comments', () => {

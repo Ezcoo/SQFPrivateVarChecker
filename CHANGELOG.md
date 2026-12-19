@@ -2,6 +2,9 @@
 
 ## [0.7.0]
 
+- Added a Shallow scan mode for missing `private` declarations. Deep remains the
+  default and includes cross-file name collisions and scope leaks. Both modes
+  have workspace scan commands in the Command Palette.
 - A scope leak whose overwritten variable is run after the call (`spawn _code`,
   `call _code`, `execVM _code`, `exec _code`) now says so in its message, since the
   caller then executes whatever the callee left in it.

@@ -7,6 +7,7 @@ const LEGACY_HIGH_RISK_SEVERITY = 'ultraHighRiskSeverity';
 
 export interface CheckerConfig extends AnalyzerOptions {
 	enable: boolean;
+	scanMode: 'deep' | 'shallow';
 	include: string;
 	exclude: string | null;
 	severity: vscode.DiagnosticSeverity;
@@ -52,6 +53,7 @@ export function readConfig(scope?: vscode.ConfigurationScope): CheckerConfig {
 
 	return {
 		enable: config.get<boolean>('enable', true),
+		scanMode: config.get<string>('scanMode') === 'shallow' ? 'shallow' : 'deep',
 		include: config.get<string>('include', '**/*.sqf'),
 		exclude: toExcludeGlob(exclude),
 		severity: toSeverity(config.get<string>('severity', 'information')),

@@ -22,7 +22,8 @@
     "SQF"
   ],
   "activationEvents": [
-    "onLanguage:sqf"
+    "onLanguage:sqf",
+    "onCommand:sqf-private-variable-checker.checkWorkspace"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -40,8 +41,13 @@
     ],
     "commands": [
       {
-        "command": "sqf-private-variable-checker.checkWorkspace",
-        "title": "Check Workspace for Non-Private Local Variables",
+        "command": "sqf-private-variable-checker.checkWorkspaceDeep",
+        "title": "Deep Private Variables scan (recommended, can be slow)",
+        "category": "SQF"
+      },
+      {
+        "command": "sqf-private-variable-checker.checkWorkspaceShallow",
+        "title": "Shallow Private Variables scan (quick, but less informative output)",
         "category": "SQF"
       },
       {
@@ -62,6 +68,17 @@
           "type": "boolean",
           "default": true,
           "description": "Enable checking of .sqf files for local variables that are assigned without being declared private."
+        },
+        "sqfPrivateVariableChecker.scanMode": {
+          "type": "string",
+          "enum": ["deep", "shallow"],
+          "default": "deep",
+          "scope": "window",
+          "enumDescriptions": [
+            "Check for missing private declarations, cross-file name collisions, and scope leaks.",
+            "Check each file independently for missing private declarations. Workspace scans run on request."
+          ],
+          "description": "Default analysis mode. A workspace scan command selects its mode for the current VS Code window."
         },
         "sqfPrivateVariableChecker.include": {
           "type": "string",
